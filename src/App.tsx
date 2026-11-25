@@ -1,6 +1,21 @@
-import { useState, useRef, useEffect } from "react";
+import {
+  useState,
+  useRef,
+  useEffect,
+  useMemo,
+  useSyncExternalStore,
+  lazy,
+  Suspense,
+} from "react";
 import { motion } from "motion/react";
+import { TimelineController } from "./engine/TimelineController";
 import "./index.css";
+
+const ExperienceCanvas = lazy(() =>
+  import("./components/ExperienceCanvas").then((mod) => ({
+    default: mod.ExperienceCanvas,
+  }))
+);
 
 type SceneId = "0" | "1" | "2" | "3" | "4";
 
@@ -12,7 +27,31 @@ export default function App() {
   const [isScrolling, setIsScrolling] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [toasts, setToasts] = useState<{ id: number; text: string }[]>([]);
+  const [webglAvailable, setWebglAvailable] = useState(true);
   const scrollRef = useRef<HTMLDivElement>(null);
+
+  const timeline = useMemo(() => {
+    const prefersReduced =
+      typeof window !== "undefined" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    return new TimelineController(prefersReduced);
+  }, []);
+
+  // Discrete UI state subscription only (no per-frame React re-renders)
+  const timelineState = useSyncExternalStore(
+    timeline.subscribe,
+    timeline.getSnapshot
+  );
+
+  useEffect(() => {
+    const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const onChange = (e: MediaQueryListEvent) => timeline.setReducedMotion(e.matches);
+    mq.addEventListener("change", onChange);
+    return () => {
+      mq.removeEventListener("change", onChange);
+      timeline.dispose();
+    };
+  }, [timeline]);
 
   useEffect(() => {
     const handleScroll = () => {
@@ -58,7 +97,15 @@ export default function App() {
       ref={scrollRef}
       style={{ height: `${SCENE_HEIGHT * 5}vh` }}
       className="scroll-smooth"
+      data-active-stage={timelineState.activeStageId}
+      data-webgl={webglAvailable ? "active" : "fallback"}
     >
+      <Suspense fallback={null}>
+        <ExperienceCanvas
+          timeline={timeline}
+          onWebGLUnavailable={() => setWebglAvailable(false)}
+        />
+      </Suspense>
       {/* Scroll wayfinding rail */}
       <div className="fixed top-0 left-1/2 -translate-x-1/2 z-50 flex space-x-2">
         {stages.map((stage) => (
