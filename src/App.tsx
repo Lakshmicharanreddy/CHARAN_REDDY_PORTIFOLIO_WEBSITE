@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect } from "react";
+import { useState, useRef, useEffect } from "react";
 import { motion } from "motion/react";
 import "./index.css";
 
@@ -39,7 +39,7 @@ export default function App() {
   }, [isScrolling]);
 
   const gotoScene = (scene: SceneId) => {
-    const targetY = scene * SCENE_HEIGHT;
+    const targetY = Number.parseInt(scene, 10) * SCENE_HEIGHT;
     window.scrollTo({
       top: targetY,
       behavior: "smooth",
