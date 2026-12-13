@@ -1,52 +1,69 @@
 import { STAGE_DEFINITIONS, type SceneStageId } from "../data/portfolioData";
 
 export type InputOwner =
-  | "THRESHOLD"
-  | "MANUAL_SCROLL"
+  | "SCROLL"
   | "DIRECT_NAV_TWEEN"
-  | "MODAL_LOCKED";
+  | "MODAL_LOCKED"
+  | "PATHWAY_ENTRY";
 
 export interface DiscreteTimelineSnapshot {
   activeStageIndex: number;
   activeStageId: SceneStageId;
   inputOwner: InputOwner;
   isModalLocked: boolean;
-  isThresholdComplete: boolean;
+  isCorridorApproach: boolean;
+  isAtDoorway: boolean;
+  isDarkPhase: boolean;
+  isBrainSettled: boolean;
   isReducedMotion: boolean;
 }
 
-const THRESHOLD_BOUNDARY = 0.12;
-const SMOOTHING_TAU = 0.8;
+const DARK_PHASE_P = 0.44;
+const BRAIN_SETTLED_P = 0.92;
+
+// Cascaded dual-stage exponential smoothing (C1-continuous velocity for both wheel & trackpad)
+const SMOOTHING_TAU_1 = 0.10;
+const SMOOTHING_TAU_2 = 0.10;
 
 /**
- * Single authoritative controller for the global timeline T in [0, 1].
- * Continuous playhead updates remain inside the engine; React only receives
- * discrete state snapshots when stage or ownership boundaries change.
+ * Single source of truth for the continuous, reversible journey P in [0.00, 1.00]:
+ * - 0.00 - 0.21: Corridor approach to doorway (Scene 01 preserved)
+ * - 0.21 - 0.31: Complete doorway stop ("SCROLL TO ENTER", waiting for manual scroll)
+ * - 0.31 - 0.92: Progressive cosmic background, dark chamber, platform & brain reveal
+ * - 0.92 - 1.00: Final settled front-facing brain composition & text reveal
+ *
+ * Scroll DOWN increases P (0 -> 1); Scroll UP decreases P (1 -> 0).
  */
 export class TimelineController {
-  private tRaw = 0;
-  private tPlayhead = 0;
-  private tFrozen: number | null = null;
-  private inputOwner: InputOwner = "THRESHOLD";
-  private isThresholdComplete = false;
+  private pRaw = 0;
+  private pMid = 0;
+  private pPlayhead = 0;
+  private pFrozen: number | null = null;
+  private inputOwner: InputOwner = "SCROLL";
   private isReducedMotion = false;
   private activeTween: { kill: () => void } | null = null;
   private navToken = 0;
 
   private listeners = new Set<() => void>();
+  private playheadListeners = new Set<(p: number) => void>();
   private snapshot: DiscreteTimelineSnapshot;
 
   constructor(reducedMotion = false) {
     this.isReducedMotion = reducedMotion;
+    if (reducedMotion) {
+      this.pRaw = 1;
+      this.pMid = 1;
+      this.pPlayhead = 1;
+    }
     this.snapshot = this.buildSnapshot();
   }
 
   public get playhead(): number {
-    return this.tPlayhead;
+    return this.pPlayhead;
   }
 
   public get rawTarget(): number {
-    return this.tRaw;
+    return this.pRaw;
   }
 
   public get owner(): InputOwner {
@@ -60,6 +77,14 @@ export class TimelineController {
     };
   };
 
+  public subscribePlayhead = (listener: (p: number) => void): (() => void) => {
+    this.playheadListeners.add(listener);
+    listener(this.pPlayhead);
+    return () => {
+      this.playheadListeners.delete(listener);
+    };
+  };
+
   public getSnapshot = (): DiscreteTimelineSnapshot => {
     return this.snapshot;
   };
@@ -68,103 +93,90 @@ export class TimelineController {
     if (this.isReducedMotion === enabled) return;
     this.isReducedMotion = enabled;
     if (enabled) {
-      this.tPlayhead = this.tRaw;
+      this.pRaw = 1;
+      this.pMid = 1;
+      this.pPlayhead = 1;
+      this.notifyPlayhead();
     }
     this.emitIfChanged();
   }
 
-  /**
-   * Advances the smoothed playhead using frame-rate-independent exponential smoothing.
-   * Called exclusively by the engine animation loop.
-   */
   public step(deltaSeconds: number): number {
-    if (this.inputOwner === "MODAL_LOCKED" && this.tFrozen !== null) {
-      this.tPlayhead = this.tFrozen;
-      return this.tPlayhead;
+    if (this.inputOwner === "MODAL_LOCKED" && this.pFrozen !== null) {
+      this.pPlayhead = this.pFrozen;
+      return this.pPlayhead;
     }
 
+    const prev = this.pPlayhead;
+
     if (this.isReducedMotion) {
-      this.tPlayhead = this.tRaw;
+      this.pMid = this.pRaw;
+      this.pPlayhead = this.pRaw;
     } else {
       const clampedDt = Math.min(Math.max(deltaSeconds, 0), 0.1);
-      const factor = 1 - Math.exp(-clampedDt / SMOOTHING_TAU);
-      this.tPlayhead += (this.tRaw - this.tPlayhead) * factor;
+      const f1 = 1 - Math.exp(-clampedDt / SMOOTHING_TAU_1);
+      const f2 = 1 - Math.exp(-clampedDt / SMOOTHING_TAU_2);
 
-      if (Math.abs(this.tRaw - this.tPlayhead) < 1e-5) {
-        this.tPlayhead = this.tRaw;
+      this.pMid += (this.pRaw - this.pMid) * f1;
+      this.pPlayhead += (this.pMid - this.pPlayhead) * f2;
+
+      if (
+        Math.abs(this.pRaw - this.pMid) < 1e-6 &&
+        Math.abs(this.pRaw - this.pPlayhead) < 1e-6
+      ) {
+        this.pMid = this.pRaw;
+        this.pPlayhead = this.pRaw;
       }
     }
 
+    if (Math.abs(this.pPlayhead - prev) > 1e-7) {
+      this.notifyPlayhead();
+    }
+
     this.emitIfChanged();
-    return this.tPlayhead;
+    return this.pPlayhead;
   }
 
   /**
-   * Updates threshold progress p in [0, 1] -> global [0.00, 0.12].
+   * Single continuous reversible input writer:
+   * - Positive delta (scroll DOWN) advances P toward 1.00.
+   * - Negative delta (scroll UP) reverses P toward 0.00.
    */
-  public setThresholdProgress(pThresh: number): void {
-    if (this.inputOwner === "MODAL_LOCKED" || this.inputOwner === "DIRECT_NAV_TWEEN") {
+  public addScrollDelta(deltaP: number): void {
+    if (
+      this.inputOwner === "MODAL_LOCKED" ||
+      this.inputOwner === "DIRECT_NAV_TWEEN" ||
+      this.inputOwner === "PATHWAY_ENTRY"
+    ) {
       return;
     }
-    const clamped = Math.min(Math.max(pThresh, 0), 1);
-    this.tRaw = THRESHOLD_BOUNDARY * clamped;
-
-    if (clamped >= 1 && !this.isThresholdComplete) {
-      this.isThresholdComplete = true;
-      this.inputOwner = "MANUAL_SCROLL";
-    } else if (clamped < 1) {
-      this.isThresholdComplete = false;
-      this.inputOwner = "THRESHOLD";
-    }
+    this.pRaw = Math.min(Math.max(this.pRaw + deltaP, 0), 1);
+    this.inputOwner = "SCROLL";
     this.emitIfChanged();
   }
 
-  /**
-   * Updates journey scroll progress p in [0, 1] -> global [0.12, 1.00].
-   */
-  public setJourneyProgress(pJourney: number): void {
-    if (this.inputOwner === "MODAL_LOCKED" || this.inputOwner === "DIRECT_NAV_TWEEN") {
+  public tweenTo(targetP: number): void {
+    if (this.inputOwner === "MODAL_LOCKED" || this.inputOwner === "PATHWAY_ENTRY") {
       return;
     }
-    const clamped = Math.min(Math.max(pJourney, 0), 1);
-    this.inputOwner = "MANUAL_SCROLL";
-    this.isThresholdComplete = true;
-    this.tRaw = THRESHOLD_BOUNDARY + (1 - THRESHOLD_BOUNDARY) * clamped;
-    this.emitIfChanged();
-  }
-
-  /**
-   * Claims exclusive DIRECT_NAV_TWEEN ownership to animate toward a target stage.
-   */
-  public navigateToStage(
-    stageIndex: number,
-    onSyncScroll?: (globalT: number) => void
-  ): void {
-    if (this.inputOwner === "MODAL_LOCKED") return;
-    const targetStage = STAGE_DEFINITIONS[stageIndex];
-    if (!targetStage) return;
+    const clampedTarget = Math.min(Math.max(targetP, 0), 1);
 
     this.killActiveTween();
     this.inputOwner = "DIRECT_NAV_TWEEN";
 
-    const targetT =
-      targetStage.index === 0
-        ? 0
-        : (targetStage.startProgress + targetStage.endProgress) * 0.5;
-
     if (this.isReducedMotion) {
-      this.tRaw = targetT;
-      this.tPlayhead = targetT;
-      this.isThresholdComplete = targetT >= THRESHOLD_BOUNDARY;
-      this.inputOwner = this.isThresholdComplete ? "MANUAL_SCROLL" : "THRESHOLD";
-      onSyncScroll?.(targetT);
+      this.pRaw = clampedTarget;
+      this.pMid = clampedTarget;
+      this.pPlayhead = clampedTarget;
+      this.inputOwner = "SCROLL";
+      this.notifyPlayhead();
       this.emitIfChanged();
       return;
     }
 
-    const proxy = { t: this.tRaw };
-    const distance = Math.abs(targetT - this.tRaw);
-    const duration = Math.min(2.0, Math.max(0.6, distance * 2.2));
+    const proxy = { p: this.pRaw };
+    const distance = Math.abs(clampedTarget - this.pRaw);
+    const duration = Math.min(3.4, Math.max(0.9, distance * 3.4));
     const currentToken = ++this.navToken;
 
     void import("gsap").then(({ default: gsapLib }) => {
@@ -172,17 +184,15 @@ export class TimelineController {
         return;
       }
       this.activeTween = gsapLib.to(proxy, {
-        t: targetT,
+        p: clampedTarget,
         duration,
-        ease: "power3.inOut",
+        ease: "power2.inOut",
         onUpdate: () => {
-          this.tRaw = proxy.t;
-          onSyncScroll?.(this.tRaw);
+          this.pRaw = proxy.p;
         },
         onComplete: () => {
           this.activeTween = null;
-          this.isThresholdComplete = this.tRaw >= THRESHOLD_BOUNDARY;
-          this.inputOwner = this.isThresholdComplete ? "MANUAL_SCROLL" : "THRESHOLD";
+          this.inputOwner = "SCROLL";
           this.emitIfChanged();
         },
       });
@@ -191,46 +201,50 @@ export class TimelineController {
     this.emitIfChanged();
   }
 
-  /**
-   * Immediately yields DIRECT_NAV_TWEEN ownership back to manual scroll on user input.
-   */
   public interruptDirectNavigation(): void {
     if (this.inputOwner !== "DIRECT_NAV_TWEEN") return;
     this.killActiveTween();
-    this.inputOwner = this.tRaw >= THRESHOLD_BOUNDARY ? "MANUAL_SCROLL" : "THRESHOLD";
+    this.inputOwner = "SCROLL";
     this.emitIfChanged();
   }
 
-  /**
-   * Freezes the playhead at its exact rendered position while a modal is open.
-   */
   public freezeForModal(): number {
     this.killActiveTween();
-    this.tFrozen = this.tPlayhead;
-    this.tRaw = this.tFrozen;
+    this.pFrozen = this.pPlayhead;
+    this.pRaw = this.pFrozen;
+    this.pMid = this.pFrozen;
     this.inputOwner = "MODAL_LOCKED";
     this.emitIfChanged();
-    return this.tFrozen;
+    return this.pFrozen;
   }
 
-  /**
-   * Restores input ownership without discontinuities after a modal closes.
-   */
-  public resumeFromModal(onSyncScroll?: (globalT: number) => void): void {
+  public resumeFromModal(): void {
     if (this.inputOwner !== "MODAL_LOCKED") return;
-    const restoredT = this.tFrozen ?? this.tPlayhead;
-    this.tRaw = restoredT;
-    this.tPlayhead = restoredT;
-    this.tFrozen = null;
-    this.isThresholdComplete = restoredT >= THRESHOLD_BOUNDARY;
-    this.inputOwner = this.isThresholdComplete ? "MANUAL_SCROLL" : "THRESHOLD";
-    onSyncScroll?.(restoredT);
+    const restored = this.pFrozen ?? this.pPlayhead;
+    this.pRaw = restored;
+    this.pMid = restored;
+    this.pPlayhead = restored;
+    this.pFrozen = null;
+    this.inputOwner = "SCROLL";
+    this.notifyPlayhead();
     this.emitIfChanged();
+  }
+
+  public setPathwayEntryLock(locked: boolean): void {
+    if (locked) {
+      this.killActiveTween();
+      this.inputOwner = "PATHWAY_ENTRY";
+      this.emitIfChanged();
+    } else if (this.inputOwner === "PATHWAY_ENTRY") {
+      this.inputOwner = "SCROLL";
+      this.emitIfChanged();
+    }
   }
 
   public dispose(): void {
     this.killActiveTween();
     this.listeners.clear();
+    this.playheadListeners.clear();
   }
 
   private killActiveTween(): void {
@@ -241,24 +255,29 @@ export class TimelineController {
     }
   }
 
-  private resolveStageIndex(t: number): number {
-    for (let i = STAGE_DEFINITIONS.length - 1; i >= 0; i--) {
-      if (t >= STAGE_DEFINITIONS[i].startProgress - 1e-6) {
-        return STAGE_DEFINITIONS[i].index;
-      }
-    }
-    return 0;
+  private notifyPlayhead(): void {
+    this.playheadListeners.forEach((cb) => cb(this.pPlayhead));
   }
 
   private buildSnapshot(): DiscreteTimelineSnapshot {
-    const activeStageIndex = this.resolveStageIndex(this.tPlayhead);
-    const stage = STAGE_DEFINITIONS[activeStageIndex] ?? STAGE_DEFINITIONS[0];
+    const p = this.pPlayhead;
+    const isCorridorApproach = p < 0.21;
+    const isAtDoorway = p >= 0.21 && p <= 0.31;
+    const isDarkPhase = p >= DARK_PHASE_P;
+    const isBrainSettled = p >= BRAIN_SETTLED_P;
+
+    const stageIndex = p < 0.21 ? 0 : p < 0.36 ? 1 : 2;
+    const stage = STAGE_DEFINITIONS[stageIndex] ?? STAGE_DEFINITIONS[0];
+
     return {
       activeStageIndex: stage.index,
       activeStageId: stage.id,
       inputOwner: this.inputOwner,
       isModalLocked: this.inputOwner === "MODAL_LOCKED",
-      isThresholdComplete: this.isThresholdComplete,
+      isCorridorApproach,
+      isAtDoorway,
+      isDarkPhase,
+      isBrainSettled,
       isReducedMotion: this.isReducedMotion,
     };
   }
@@ -270,7 +289,10 @@ export class TimelineController {
       next.activeStageIndex !== prev.activeStageIndex ||
       next.inputOwner !== prev.inputOwner ||
       next.isModalLocked !== prev.isModalLocked ||
-      next.isThresholdComplete !== prev.isThresholdComplete ||
+      next.isCorridorApproach !== prev.isCorridorApproach ||
+      next.isAtDoorway !== prev.isAtDoorway ||
+      next.isDarkPhase !== prev.isDarkPhase ||
+      next.isBrainSettled !== prev.isBrainSettled ||
       next.isReducedMotion !== prev.isReducedMotion
     ) {
       this.snapshot = next;
